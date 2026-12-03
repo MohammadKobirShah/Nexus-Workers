@@ -1,8 +1,0 @@
-node_modules/
-.wrangler/
-.dev.vars
-.env
-*.zip
-
-.test-build/
-audit-result.json

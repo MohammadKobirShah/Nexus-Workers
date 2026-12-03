@@ -1,3 +1,0 @@
-# Copy to .dev.vars for local use only. Use wrangler secret put in production.
-ADMIN_PASSWORD=replace-with-a-long-unique-password
-APP_SECRET=replace-with-at-least-32-random-characters
