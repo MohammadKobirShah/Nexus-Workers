@@ -16,10 +16,10 @@ export class NexusStore {
     this.state=state; this.env=env; this.sql=state.storage.sql; this.tail=Promise.resolve();
     this.sql.exec('CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS staging (id TEXT PRIMARY KEY, data TEXT NOT NULL)');
-    this.sql.exec('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
-    this.sql.exec('CREATE TABLE IF NOT EXISTS attempts (id TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL)');
     state.blockConcurrencyWhile(async()=>{
       if(!await state.storage.get('playlistKey')) await state.storage.put('playlistKey',random());
+      // Reuse an existing deployment secret once, so previously issued playback links continue working.
+      if(!await state.storage.get('playbackSecret')) await state.storage.put('playbackSecret',env.APP_SECRET?.length>=32 ? env.APP_SECRET : random());
     });
   }
   serial(fn) {
@@ -29,11 +29,6 @@ export class NexusStore {
     try {
       const res=await this.route(request);
       const headers=new Headers(res.headers);
-      const requestUrl=new URL(request.url);
-      if(requestUrl.pathname.startsWith('/api/')&&!['/api/login','/api/logout'].includes(requestUrl.pathname)&&res.status<400) {
-        const session=this.session(request);
-        if(session) headers.set('Set-Cookie',this.cookie(session,requestUrl));
-      }
       headers.set('X-Content-Type-Options','nosniff');
       headers.set('Referrer-Policy','no-referrer');
       headers.set('X-Frame-Options','DENY');
@@ -60,21 +55,11 @@ export class NexusStore {
     const origin=req.headers.get('Origin');
     assert(!origin||origin===u.origin,403,'Cross-origin requests are not allowed');
   }
-  session(req) {
-    const id=(req.headers.get('Cookie')||'').match(/(?:^|;\s*)nexus_session=([\w-]+)/)?.[1];
-    if(!id) return null;
-    const row=this.sql.exec('SELECT expires FROM sessions WHERE id=?',id).toArray()[0];
-    if(!row||row.expires<now()) return null;
-    this.sql.exec('UPDATE sessions SET expires=? WHERE id=?',now()+300000,id);
-    return id;
-  }
-  cookie(id,u) { return `nexus_session=${id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${id?300:0}${u.protocol==='https:'?'; Secure':''}`; }
   async route(req) {
     const u=new URL(req.url), path=u.pathname;
     assert(['GET','HEAD','POST'].includes(req.method),405,'Method not allowed');
     if(path==='/health'&&req.method==='GET') return json({ok:true,service:'nexus-worker'});
     if(path==='/'&&req.method==='GET') return new Response(page,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}});
-    assert(this.env.ADMIN_PASSWORD?.length>=12&&this.env.APP_SECRET?.length>=32,503,'Set ADMIN_PASSWORD (12+ characters) and APP_SECRET (32+ characters) Worker secrets first');
     if(['/playlist.m3u','/playlist.php'].includes(path)) {
       assert(['GET','HEAD'].includes(req.method),405,'Method not allowed');
       await this.playlistAuth(u);
@@ -87,18 +72,13 @@ export class NexusStore {
     }
     if(path==='/proxy') {
       assert(['GET','HEAD'].includes(req.method),405,'Method not allowed');
-      const data=await unseal(u.searchParams.get('t'),this.env.APP_SECRET);
+      const data=await unseal(u.searchParams.get('t'),await this.state.storage.get('playbackSecret'));
       assert(await equal(data.key,await this.getKey()),403,'Playback link revoked');
       const c=await this.getConfig(); assert(c,409,'No portal configured');
       return this.proxy(req,u,data.url,c,data.exp);
     }
     assert(path.startsWith('/api/'),404,'Not found');
     this.guardMutation(req,u);
-    if(path==='/api/login'&&req.method==='POST') return this.login(req,u);
-    const session=this.session(req); assert(session,401,'Sign in required (sessions expire after 5 minutes idle)');
-    if(path==='/api/logout'&&req.method==='POST') {
-      this.sql.exec('DELETE FROM sessions WHERE id=?',session); return json({ok:true},200,{'Set-Cookie':this.cookie('',u)});
-    }
     if(path==='/api/state'&&req.method==='GET') {
       const c=await this.getConfig(), key=await this.getKey();
       const count=this.sql.exec('SELECT count(*) AS n FROM channels').one().n;
@@ -144,20 +124,6 @@ export class NexusStore {
     if(path==='/api/sync/start'&&req.method==='POST') return this.serial(()=>this.syncStart());
     if(path==='/api/sync/step'&&req.method==='POST') return this.serial(()=>this.syncStep());
     throw new HttpError(404,'Not found');
-  }
-  async login(req,u) {
-    const d=await this.body(req);
-    const ip=req.headers.get('CF-Connecting-IP')||'local';
-    this.sql.exec('DELETE FROM sessions WHERE expires<?',now());
-    this.sql.exec('DELETE FROM attempts WHERE expires<?',now());
-    const rate=this.sql.exec('SELECT count FROM attempts WHERE id=?',ip).toArray()[0];
-    assert(!rate||rate.count<5,429,'Too many login attempts. Try again in 15 minutes.');
-    // Increment synchronously before awaiting password comparison so concurrent attempts count.
-    this.sql.exec('INSERT INTO attempts VALUES (?,1,?) ON CONFLICT(id) DO UPDATE SET count=count+1',ip,now()+900000);
-    assert(await equal(d.username,this.env.ADMIN_USER||'admin')&&await equal(d.password,this.env.ADMIN_PASSWORD),401,'Incorrect username or password');
-    this.sql.exec('DELETE FROM attempts WHERE id=?',ip);
-    const id=random();this.sql.exec('INSERT INTO sessions VALUES (?,?)',id,now()+300000);
-    return json({ok:true},200,{'Set-Cookie':this.cookie(id,u)});
   }
   async playlistAuth(u) {
     const k=u.searchParams.get('key');assert(k&&await equal(k,await this.getKey()),403,'Invalid or missing playlist key');
@@ -235,7 +201,7 @@ export class NexusStore {
     if(!c.proxy) return new Response(null,{status:302,headers:{Location:target,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
     const exp=now()+6*3600000;
     // Redirect into a capability URL so the state-mutation queue isn't held by a live stream.
-    const token=await seal({url:target,exp,key:await this.getKey()},this.env.APP_SECRET);
+    const token=await seal({url:target,exp,key:await this.getKey()},await this.state.storage.get('playbackSecret'));
     return new Response(null,{status:302,headers:{Location:u.origin+'/proxy?t='+token,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
   }
   async proxy(req,u,target,c,exp) {
@@ -255,7 +221,7 @@ export class NexusStore {
       const key=await this.getKey();
       const result=await rewriteHls(text,finalUrl,async href=>{
         allowedUrl(href,c.hosts);
-        const token=await seal({url:href,exp,key},this.env.APP_SECRET);
+        const token=await seal({url:href,exp,key},await this.state.storage.get('playbackSecret'));
         return u.origin+'/proxy?t='+token;
       });
       out.set('Content-Type','application/vnd.apple.mpegurl; charset=utf-8');out.delete('Content-Length');out.delete('Content-Range');out.delete('ETag');out.delete('Last-Modified');
