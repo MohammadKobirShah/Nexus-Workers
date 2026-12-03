@@ -16,7 +16,7 @@
 - HLS variant/media playlist, segment এবং `URI="..."`-যুক্ত key/map ইত্যাদির URL rewriting।
 - Binary stream সরাসরি pipe করা হয়; সমর্থিত upstream-এর জন্য `Range`, `Content-Range`, `206` ও `HEAD`।
 - মূল প্রকল্পের XOR-এর পরিবর্তে AES-GCM encrypted, authenticated playback capability।
-- নির্দিষ্ট upstream host allowlist, redirect validation, CSRF header।
+- stream-এর public URL ও redirect validation, portal API-তে host restriction এবং CSRF header।
 
 ড্যাশবোর্ডের বোতাম ও লেবেল ইংরেজিতে; এই নির্দেশনাটি বাংলায় লেখা।
 
@@ -56,15 +56,11 @@ Deploy কমান্ডে দেখানো HTTPS URL খুলুন। প
 
 একবারে একটি sync পরিচালনা করুন। একাধিক browser tab থেকে একই sync চালাবেন না। Sync-এর সময় আগের playlist চালু থাকে; সফল হলে staging তালিকা atomically বর্তমান তালিকার জায়গা নেয়। খালি/ব্যর্থ sync আগের চ্যানেল মুছে দেয় না। পোর্টাল URL বা MAC পরিবর্তন করলে আগের তালিকা পরিষ্কার হয়।
 
-### Stream host allowlist
+### Stream ও CDN host
 
-পোর্টালের নিজস্ব `host:port` শুরু থেকেই অনুমোদিত থাকে। অন্য CDN-এ stream, redirect, key বা segment থাকলে তার **সঠিক hostname এবং প্রয়োজনে port** যোগ করুন:
+Stream, redirect, HLS playlist, segment ও key-এর জন্য public HTTP/HTTPS hostname বা port আলাদাভাবে যোগ করতে হয় না। **Save stream settings** দিয়ে proxy মোড বদলানো যায়। Portal API-এর redirect এখনও মূল portal host-এ সীমিত।
 
-```text
-cdn.your-provider.com, media.your-provider.com:8080
-```
-
-এখানে `https://`, path বা wildcard দেবেন না। **Save stream settings** দিয়ে পুনরায় handshake ছাড়াই তালিকা বা proxy মোড বদলানো যায়। অজানা host স্বয়ংক্রিয়ভাবে অনুমোদিত হয় না। Redirect-এর প্রতিটি ধাপ allowlist-এ থাকতে হবে।
+**নিরাপত্তা ঝুঁকি:** public dashboard দিয়ে অন্য কেউ portal পরিবর্তন করে Worker-কে তাদের বেছে নেওয়া public destination-এ request পাঠাতে পারে। URL validation সরাসরি private/local IP ও কিছু সংরক্ষিত hostname আটকায়, কিন্তু DNS rebinding আটকায় না। শুধু বিশ্বাসযোগ্য পরিবেশে ব্যবহার করুন এবং প্রয়োজনে dashboard/API-তে বাহ্যিক access control দিন।
 
 ### Direct বনাম proxy
 
@@ -103,7 +99,7 @@ npm run bundle
 | --- | --- | --- |
 | GET | `/health` | সার্ভিসের health; portal connectivity পরীক্ষা নয় |
 | GET | `/api/state` | sanitized configuration, count, playlist URL |
-| POST | `/api/connect` | `{url,mac,model,streamHosts,proxy,sn,device_id,device_id2,signature}` |
+| POST | `/api/connect` | `{url,mac,model,proxy,sn,device_id,device_id2,signature}` |
 | POST | `/api/settings` | `{streamHosts,proxy}` পরিবর্তন |
 | POST | `/api/sync/start` | নতুন sync |
 | POST | `/api/sync/step` | পরবর্তী page; `done:true` হওয়া পর্যন্ত |
@@ -123,7 +119,7 @@ npm run bundle
 - Child playback capability ছয় ঘণ্টা মেয়াদি। দীর্ঘ live session-এ মেয়াদ শেষ হলে channel পুনরায় খুলুন; নতুন capability তৈরি হবে। Key rotation ভবিষ্যৎ request আটকায়, ইতোমধ্যে চলমান binary response তাৎক্ষণিক বিচ্ছিন্ন করে না।
 - Playback encryption key Durable Object storage-এ রাখা হয়। **Rotate key** পুরোনো playlist ও playback capability বাতিল করে; storage reset করলে পুরোনো capability-ও কাজ করবে না।
 - TLS certificate যাচাই বন্ধ করা হয়নি। Invalid/self-signed certificate-যুক্ত upstream-এর সঙ্গে কাজ নাও করতে পারে।
-- Allowlist-এর সব hostname আপনার বিশ্বাসযোগ্য provider-এর হতে হবে। Private/local IP ও কিছু reserved hostname সরাসরি আটকানো হয়, IPv6 address সমর্থিত নয়। এটি DNS pinning বা পূর্ণ DNS-rebinding প্রতিরোধ নয়। ড্যাশবোর্ড public হওয়ায় অন্যরাও allowlist বদলাতে পারে।
+- সব public stream/CDN host অনুমোদিত। Private/local IP ও কিছু reserved hostname সরাসরি আটকানো হয়, IPv6 address সমর্থিত নয়। এটি DNS pinning বা পূর্ণ DNS-rebinding প্রতিরোধ নয়; public dashboard দিয়ে অন্য কেউ Worker-এর destination পরিবর্তন করতে পারে।
 - Durable Object storage-এ portal config ও token থাকে; Cloudflare account access সুরক্ষিত রাখুন। Dashboard API token বা portal password প্রকাশ করে না। Public playlist-এ provider-এর logo URL থাকতে পারে।
 - এই সংস্করণ public, single-portal এবং ছোট ব্যক্তিগত deployment-এর জন্য। সমস্ত storage/proxy request একই Durable Object দিয়ে যায়; বড় public relay হিসেবে scale-test করা হয়নি। Account quotas, CPU, storage এবং request limits প্রযোজ্য।
 - Channels সর্বোচ্চ ৫০,০০০; pagination safety limit ১,০০০ page। Portal JSON body সর্বোচ্চ ১৬ MiB, HLS manifest ২ MiB, admin JSON ১৬ KiB। বড় তালিকার parsing বা প্রচুর HLS URL encryption plan-এর CPU/memory সীমায় পড়তে পারে।
@@ -135,9 +131,8 @@ npm run bundle
 ## ৮. সমস্যা হলে
 
 - **401 / profile not authorized:** provider-এর নিবন্ধিত MAC/device তথ্য ও subscription যাচাই করুন; MAC অনুমান বা scan করবেন না।
-- **Upstream host is not allowed:** provider-এর পরিচিত stream/CDN hostname ও port stream settings-এ যোগ করুন। Error-এ গোপন stream URL প্রকাশ করা হয় না।
 - **কোনো চ্যানেল নেই:** Sync চালান; ভুল API path হলে সঠিক `/portal.php` বা `/server/load.php` দিন।
-- **Playlist কাজ করে, video নয়:** CDN allowlist, provider IP binding, account concurrency, upstream TLS এবং আপনার Cloudflare plan পরীক্ষা করুন।
+- **Playlist কাজ করে, video নয়:** provider IP binding, account concurrency, upstream TLS এবং আপনার Cloudflare plan পরীক্ষা করুন।
 - **Token expired:** Channel পুনরায় খুলুন।
 
 ## ফাইল
