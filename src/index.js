@@ -62,20 +62,22 @@ export class NexusStore {
     if(path==='/'&&req.method==='GET') return new Response(page,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"}});
     if(['/playlist.m3u','/playlist.php'].includes(path)) {
       assert(['GET','HEAD'].includes(req.method),405,'Method not allowed');
-      await this.playlistAuth(u);
-      if(u.searchParams.has('id')) return this.serial(()=>this.play(req,u,u.searchParams.get('id')));
-      return this.playlist(req,u);
+      return this.serial(async()=>{
+        await this.playlistAuth(u);
+        if(u.searchParams.has('id')) return this.play(req,u,u.searchParams.get('id'));
+        return this.playlist(req,u);
+      });
     }
     if(path.startsWith('/play/')) {
-      assert(['GET','HEAD'].includes(req.method),405,'Method not allowed'); await this.playlistAuth(u);
-      return this.serial(()=>this.play(req,u,decodeURIComponent(path.slice(6))));
+      assert(['GET','HEAD'].includes(req.method),405,'Method not allowed');
+      return this.serial(async()=>{await this.playlistAuth(u);return this.play(req,u,decodeURIComponent(path.slice(6)));});
     }
     if(path==='/proxy') {
       assert(['GET','HEAD'].includes(req.method),405,'Method not allowed');
       const data=await unseal(u.searchParams.get('t'),await this.state.storage.get('playbackSecret'));
       assert(await equal(data.key,await this.getKey()),403,'Playback link revoked');
       const c=await this.getConfig(); assert(c,409,'No portal configured');
-      return this.proxy(req,u,data.url,c,data.exp);
+      return this.proxy(req,u,data.url,c,data.exp,data.key);
     }
     assert(path.startsWith('/api/'),404,'Not found');
     this.guardMutation(req,u);
@@ -87,8 +89,10 @@ export class NexusStore {
     }
     if(path==='/api/channels'&&req.method==='GET') {
       const search=(u.searchParams.get('q')||'').toLowerCase().slice(0,100);
-      const offset=Math.max(0,Math.min(50000,Number(u.searchParams.get('offset'))||0));
-      const rows=this.sql.exec("SELECT data FROM channels WHERE lower(json_extract(data, '$.name')) LIKE ? OR lower(json_extract(data, '$.genre')) LIKE ? ORDER BY CAST(json_extract(data,'$.number') AS INTEGER),id LIMIT 100 OFFSET ?",'%'+search+'%','%'+search+'%',offset).toArray();
+      const rawOffset=Number(u.searchParams.get('offset'));
+      const offset=Number.isFinite(rawOffset)?Math.max(0,Math.min(50000,Math.trunc(rawOffset))):0;
+      // SQLite limits LIKE patterns to 50 bytes; instr supports longer and literal searches.
+      const rows=this.sql.exec("SELECT data FROM channels WHERE instr(lower(json_extract(data, '$.name')), ?) > 0 OR instr(lower(json_extract(data, '$.genre')), ?) > 0 ORDER BY CAST(json_extract(data,'$.number') AS INTEGER),id LIMIT 100 OFFSET ?",search,search,offset).toArray();
       return json({channels:rows.map(r=>{const {cmd,...c}=JSON.parse(r.data);return c;})});
     }
     if(path==='/api/connect'&&req.method==='POST') {
@@ -209,21 +213,26 @@ export class NexusStore {
     const token=await seal({url:target,exp,key:await this.getKey()},await this.state.storage.get('playbackSecret'));
     return new Response(null,{status:302,headers:{Location:u.origin+'/proxy?t='+token,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
   }
-  async proxy(req,u,target,c,exp) {
+  async proxy(req,u,target,c,exp,capabilityKey) {
     publicUrl(target);
     const headers={'User-Agent':UA,Accept:'*/*'};
     // Do not send portal bearer credentials to CDN servers.
     if(new URL(target).origin===new URL(c.url).origin) Object.assign(headers,new Portal(c).headers());
     for(const name of ['Range','If-Range']) if(req.headers.has(name)) headers[name]=req.headers.get(name);
-    const {response:up,url:finalUrl}=await safeFetch(target,{allowPublicHosts:true,headers,method:req.method});
+    const {response:up,url:finalUrl,redirectUrl}=await safeFetch(target,{allowPublicHosts:true,redirectNumericIp:true,headers,method:req.method});
+    // The player, not the Worker, must fetch numeric IP origins. No portal headers are forwarded.
+    if(redirectUrl) return new Response(null,{status:302,headers:{Location:redirectUrl,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
     if(!up.ok&&up.status!==416) { await up.body?.cancel(); throw new HttpError(502,'Stream upstream returned HTTP '+up.status); }
     const out=new Headers({'Cache-Control':'no-store','Access-Control-Allow-Origin':'*','Access-Control-Expose-Headers':'Content-Range, Accept-Ranges, Content-Length'});
     for(const h of ['Content-Type','Content-Length','Content-Range','Accept-Ranges','ETag','Last-Modified']) if(up.headers.has(h)) out.set(h,up.headers.get(h));
-    const isHls=/mpegurl/i.test(up.headers.get('Content-Type')||'')||/\.m3u8?$/i.test(new URL(finalUrl).pathname);
+    const type=up.headers.get('Content-Type')||'';
+    // Some servers redirect an .m3u8 URL to binary media. Trust an explicit media type.
+    const isHls=up.status!==416&&(/mpegurl/i.test(type)||(!/^(?:video|audio)\//i.test(type)&&/\.m3u8?$/i.test(new URL(finalUrl).pathname)));
     if(isHls&&req.method!=='HEAD') {
       assert(up.status!==206,416,'Byte ranges on HLS manifests are not supported');
       const text=await limitedText(up);
-      const key=await this.getKey();
+      // Keep the authenticated key: an in-flight response must not acquire a newly rotated key.
+      const key=capabilityKey;
       const result=await rewriteHls(text,finalUrl,async href=>{
         publicUrl(href);
         const token=await seal({url:href,exp,key},await this.state.storage.get('playbackSecret'));

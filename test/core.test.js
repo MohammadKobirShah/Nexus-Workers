@@ -11,6 +11,18 @@ test('exact host and port allowlist prevents suffix confusion',()=>{
   assert.equal(allowedUrl('http://cdn.provider.com:8080/a',['cdn.provider.com:8080']).port,'8080');
   for(const value of ['http://cdn.provider.com/a','http://cdn.provider.com.evil.com/a','http://cdn.provider.com:9090/a']) assert.throws(()=>allowedUrl(value,['cdn.provider.com:8080']));
 });
+test('proxy handoff redirects public numeric IPs without fetching them',async()=>{
+  const numeric='http://203.0.113.7/live.m3u8?token=example';
+  let calls=0;
+  const initial=await safeFetch(numeric,{allowPublicHosts:true,redirectNumericIp:true,fetcher:async()=>{calls++;throw Error('must not fetch numeric IP')}});
+  assert.equal(initial.redirectUrl,numeric);assert.equal(calls,0);
+  const redirected=await safeFetch('https://cdn.provider.com/live',{allowPublicHosts:true,redirectNumericIp:true,fetcher:async()=>{
+    calls++;return new Response(null,{status:302,headers:{Location:numeric}});
+  }});
+  assert.equal(redirected.redirectUrl,numeric);assert.equal(calls,1);
+  await assert.rejects(()=>safeFetch('http://127.0.0.1/secret',{allowPublicHosts:true,redirectNumericIp:true}),/Private/);
+  await assert.rejects(()=>safeFetch('https://cdn.provider.com/live',{allowPublicHosts:true,redirectNumericIp:true,fetcher:async()=>new Response(null,{status:302,headers:{Location:'http://10.0.0.1/secret'}})}),/Private/);
+});
 test('encrypted capabilities round trip; expiry, tampering and wrong secrets fail',async()=>{
   const data={url:'https://cdn.provider.com/live.m3u8',exp:Date.now()+10000,key:'test'};
   const token=await seal(data,secret); assert.deepEqual(await unseal(token,secret),data);assert.ok(!token.includes('provider'));

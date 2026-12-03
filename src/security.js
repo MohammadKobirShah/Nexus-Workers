@@ -47,10 +47,12 @@ export function allowedUrl(input, hosts) {
   assert(Array.isArray(hosts) && hosts.includes(u.host.toLowerCase()),403,'Portal API redirected to an unapproved host');
   return u;
 }
-export async function safeFetch(input, {hosts, allowPublicHosts=false, headers={}, method='GET', fetcher=fetch}={}) {
+export async function safeFetch(input, {hosts, allowPublicHosts=false, redirectNumericIp=false, headers={}, method='GET', fetcher=fetch}={}) {
   let url=String(input);
   for(let i=0;i<6;i++) {
     const u=allowPublicHosts ? publicUrl(url) : allowedUrl(url,hosts);
+    // Workers cannot fetch literal IPs. Hand off only validated public IPs to the player.
+    if(redirectNumericIp && /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname)) return {redirectUrl:u.href};
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),20000);
     let res;
