@@ -28,17 +28,18 @@ test('upstream redirects validate every hop and strip credentials across origins
   const calls=[];const fetcher=async(u,opts)=>{calls.push({u,headers:new Headers(opts.headers)});return calls.length===1?new Response(null,{status:302,headers:{Location:'https://cdn.provider.com/seg.ts'}}):new Response('segment')};
   const got=await safeFetch('https://portal.provider.com/live',{hosts:['portal.provider.com','cdn.provider.com'],headers:{Authorization:'Bearer secret',Cookie:'mac=secret',Range:'bytes=0-3'},fetcher});
   assert.equal(await got.response.text(),'segment');assert.equal(calls[1].headers.get('Authorization'),null);assert.equal(calls[1].headers.get('Cookie'),null);assert.equal(calls[1].headers.get('Range'),'bytes=0-3');
+  await assert.rejects(()=>safeFetch('https://portal.provider.com/live',{hosts:['portal.provider.com'],fetcher:async()=>new Response(null,{status:302,headers:{Location:'https://cdn.provider.com/secret'}})}),/unapproved host/);
   await assert.rejects(()=>safeFetch('https://portal.provider.com/live',{hosts:['portal.provider.com'],fetcher:async()=>new Response(null,{status:302,headers:{Location:'http://127.0.0.1/secret'}})}));
+  await assert.rejects(()=>safeFetch('https://portal.provider.com/live',{allowPublicHosts:true,fetcher:async()=>new Response(null,{status:302,headers:{Location:'http://127.0.0.1/secret'}})}));
 });
 test('bounded body reader rejects oversized input',async()=>{
   assert.equal(await limitedText(new Response('hello'),5),'hello');await assert.rejects(()=>limitedText(new Response('hello'),4),/too large/);
 });
 test('playlist fields cannot inject lines or attributes',()=>{assert.equal(m3uText('a"\nb\r#EXTINF:evil'),'a  b #EXTINF:evil')});
 test('configuration understands /c/, custom subpaths and explicit APIs',()=>{
-  const c=portalConfig({url:'https://portal.provider.com/stalker_portal/c/',mac:'00:1a:79:01:02:03',streamHosts:'cdn.provider.com:8080',proxy:false});
+  const c=portalConfig({url:'https://portal.provider.com/stalker_portal/c/',mac:'00:1a:79:01:02:03',proxy:false});
   assert.equal(c.endpoints[0],'https://portal.provider.com/stalker_portal/server/load.php');assert.equal(c.mac,'00:1A:79:01:02:03');assert.equal(c.proxy,false);
   assert.deepEqual(portalConfig({...c,url:'https://portal.provider.com/custom/portal.php'}).endpoints,['https://portal.provider.com/custom/portal.php']);
-  assert.throws(()=>portalConfig({...c,streamHosts:'cdn.provider.com/path'}));
 });
 test('portal response list normalization handles common wrappers',()=>{
   const row={id:'1',name:'News',cmd:'ffrt test'};

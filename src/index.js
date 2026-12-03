@@ -1,4 +1,4 @@
-import {HttpError,assert,random,equal,seal,unseal,allowedUrl,safeFetch,limitedText,rewriteHls,m3uText} from './security.js';
+import {HttpError,assert,random,equal,seal,unseal,publicUrl,safeFetch,limitedText,rewriteHls,m3uText} from './security.js';
 import {Portal,portalConfig,listOf,UA} from './portal.js';
 import {page} from './ui.js';
 
@@ -82,7 +82,7 @@ export class NexusStore {
     if(path==='/api/state'&&req.method==='GET') {
       const c=await this.getConfig(), key=await this.getKey();
       const count=this.sql.exec('SELECT count(*) AS n FROM channels').one().n;
-      const config=c?{url:c.url,mac:c.mac,model:c.model,proxy:c.proxy,streamHosts:c.hosts.filter(h=>h!==new URL(c.url).host).join(', '),...c.extras,profile:c.profile}:null;
+      const config=c?{url:c.url,mac:c.mac,model:c.model,proxy:c.proxy,...c.extras,profile:c.profile}:null;
       return json({config,count,syncedAt:await this.state.storage.get('syncedAt')||null,job:await this.state.storage.get('job')||null,playlistUrl:u.origin+'/playlist.m3u?key='+key});
     }
     if(path==='/api/channels'&&req.method==='GET') {
@@ -108,8 +108,7 @@ export class NexusStore {
       const d=await this.body(req);
       return this.serial(async()=>{
         const c=await this.getConfig(); assert(c,409,'Connect a portal first');
-        const checked=portalConfig({...c,...c.extras,streamHosts:d.streamHosts,proxy:d.proxy});
-        c.hosts=checked.hosts;c.proxy=checked.proxy;
+        c.proxy=d.proxy!==false;
         await this.state.storage.put('config',c);return json({ok:true});
       });
     }
@@ -162,11 +161,16 @@ export class NexusStore {
     const c=await this.getConfig();assert(c,409,'Connect a portal first');
     const p=new Portal(c);await p.ensure();
     const genres=await p.genres();
-    let rows=[];
-    try { rows=listOf(await p.authorized('get_all_channels')); } catch(e) { if(e.status===401) throw e; }
+    let rows=[], expectedTotal=0;
+    try {
+      const result=await p.authorized('get_all_channels');
+      rows=listOf(result);
+      expectedTotal=Number(result.js?.total_items??result.total_items)||0;
+    } catch(e) { if(e.status===401) throw e; }
     this.sql.exec('DELETE FROM staging');
-    if(rows.length) { this.insert(rows,p,genres); return this.finish(p); }
-    const job={done:false,page:0,count:0,genres,startedAt:now(),lastSignature:''};
+    // Some portals return only the first page from get_all_channels. Never publish it as a complete list.
+    if(rows.length && (!expectedTotal || rows.length>=expectedTotal)) { this.insert(rows,p,genres); return this.finish(p); }
+    const job={done:false,page:0,count:0,genres,startedAt:now(),lastSignature:'',expectedTotal};
     await this.state.storage.put({config:p.c,job});return json({done:false,page:0,count:0});
   }
   async syncStep() {
@@ -178,7 +182,8 @@ export class NexusStore {
     const p=new Portal(c);
     const d=await p.authorized('get_ordered_list',{genre:'*',force_ch_link_check:'',fav:'0',sortby:'number',p:String(job.page)});
     const rows=listOf(d);
-    const total=Number(d.js?.total_items??d.total_items)||0;
+    const total=Math.max(Number(d.js?.total_items??d.total_items)||0,job.expectedTotal||0);
+    job.expectedTotal=total;
     if(!rows.length) {
       assert(!total||job.count>=total,502,'Portal ended pagination early. Previous playlist retained.');
       return this.finish(p);
@@ -197,7 +202,7 @@ export class NexusStore {
     const row=this.sql.exec('SELECT data FROM channels WHERE id=?',id).toArray()[0];assert(row,404,'Channel not found');
     const ch=JSON.parse(row.data),p=new Portal(c);
     const target=await p.resolve(ch.cmd);await this.state.storage.put('config',p.c);
-    allowedUrl(target,c.hosts);
+    publicUrl(target);
     if(!c.proxy) return new Response(null,{status:302,headers:{Location:target,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
     const exp=now()+6*3600000;
     // Redirect into a capability URL so the state-mutation queue isn't held by a live stream.
@@ -205,12 +210,12 @@ export class NexusStore {
     return new Response(null,{status:302,headers:{Location:u.origin+'/proxy?t='+token,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'}});
   }
   async proxy(req,u,target,c,exp) {
-    allowedUrl(target,c.hosts);
+    publicUrl(target);
     const headers={'User-Agent':UA,Accept:'*/*'};
     // Do not send portal bearer credentials to CDN servers.
     if(new URL(target).origin===new URL(c.url).origin) Object.assign(headers,new Portal(c).headers());
     for(const name of ['Range','If-Range']) if(req.headers.has(name)) headers[name]=req.headers.get(name);
-    const {response:up,url:finalUrl}=await safeFetch(target,{hosts:c.hosts,headers,method:req.method});
+    const {response:up,url:finalUrl}=await safeFetch(target,{allowPublicHosts:true,headers,method:req.method});
     if(!up.ok&&up.status!==416) { await up.body?.cancel(); throw new HttpError(502,'Stream upstream returned HTTP '+up.status); }
     const out=new Headers({'Cache-Control':'no-store','Access-Control-Allow-Origin':'*','Access-Control-Expose-Headers':'Content-Range, Accept-Ranges, Content-Length'});
     for(const h of ['Content-Type','Content-Length','Content-Range','Accept-Ranges','ETag','Last-Modified']) if(up.headers.has(h)) out.set(h,up.headers.get(h));
@@ -220,7 +225,7 @@ export class NexusStore {
       const text=await limitedText(up);
       const key=await this.getKey();
       const result=await rewriteHls(text,finalUrl,async href=>{
-        allowedUrl(href,c.hosts);
+        publicUrl(href);
         const token=await seal({url:href,exp,key},await this.state.storage.get('playbackSecret'));
         return u.origin+'/proxy?t='+token;
       });

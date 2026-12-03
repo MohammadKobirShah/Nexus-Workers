@@ -44,13 +44,13 @@ export function publicUrl(input) {
 }
 export function allowedUrl(input, hosts) {
   const u=publicUrl(input);
-  assert(hosts.includes(u.host.toLowerCase()),403,'Upstream host is not allowed. Add its exact host:port in portal settings.');
+  assert(Array.isArray(hosts) && hosts.includes(u.host.toLowerCase()),403,'Portal API redirected to an unapproved host');
   return u;
 }
-export async function safeFetch(input, {hosts, headers={}, method='GET', fetcher=fetch}={}) {
+export async function safeFetch(input, {hosts, allowPublicHosts=false, headers={}, method='GET', fetcher=fetch}={}) {
   let url=String(input);
   for(let i=0;i<6;i++) {
-    const u=allowedUrl(url,hosts);
+    const u=allowPublicHosts ? publicUrl(url) : allowedUrl(url,hosts);
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),20000);
     let res;
@@ -61,7 +61,7 @@ export async function safeFetch(input, {hosts, headers={}, method='GET', fetcher
       const location=res.headers.get('location'); await res.body?.cancel();
       assert(location,502,'Upstream redirect has no location');
       const next=new URL(location,u);
-      // Never leak credentials even to another allowlisted CDN.
+      // Never leak portal credentials to a different origin.
       if(next.origin!==u.origin) {
         headers=new Headers(headers); headers.delete('Authorization'); headers.delete('Cookie'); headers.delete('Referer');
       }

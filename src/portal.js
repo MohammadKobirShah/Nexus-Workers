@@ -16,18 +16,11 @@ export function portalConfig(data) {
   assert(/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac),400,'Enter a valid authorized device MAC address');
   const model=String(data.model||'MAG250').trim();
   assert(/^[\w-]{1,40}$/.test(model),400,'Invalid device model');
-  const hosts=[url.host.toLowerCase()];
-  for(const host of String(data.streamHosts||'').split(/[\s,]+/).filter(Boolean)) {
-    const u=publicUrl('https://'+host);
-    assert(u.pathname==='/'&&!u.search,400,'Stream hosts must be exact hostnames, optionally with a port');
-    hosts.push(u.host.toLowerCase());
-  }
-  assert(hosts.length<=33,400,'At most 32 additional stream hosts');
   const extras={};
   for(const k of ['sn','device_id','device_id2','signature']) {
     if(data[k]) { assert(/^[\w-]{1,128}$/.test(data[k]),400,'Invalid device field: '+k); extras[k]=data[k]; }
   }
-  return {url:url.href,mac,model,extras,hosts:[...new Set(hosts)],endpoints,proxy:data.proxy!==false};
+  return {url:url.href,mac,model,extras,endpoints,proxy:data.proxy!==false};
 }
 export function listOf(value) {
   let v=value?.js??value;
@@ -118,7 +111,7 @@ export class Portal {
     if(!value) value=cmd;
     const match=String(value).match(/https?:\/\/[^\s"']+/i);
     assert(match,502,'Portal did not return a playable HTTP(S) stream');
-    // URL allowlisting in the proxy rejects localhost placeholders if resolution failed.
+    // Public URL validation rejects localhost placeholders if resolution failed.
     return match[0];
   }
 }
