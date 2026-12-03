@@ -67,6 +67,8 @@ Stream, redirect, HLS playlist, segment ও key-এর জন্য public HTTP/
 - **Proxy চালু:** Worker-এর encrypted URL দিয়ে HLS ও binary media আনা হয়। Portal bearer token/MAC cookie শুধু পোর্টালের একই origin-এ পাঠানো হয়, CDN-এ নয়।
 - **Proxy বন্ধ:** `create_link` দিয়ে URL resolve করে player-কে `302` redirect দেওয়া হয়। Player সরাসরি provider-এর stream নেয়; provider URL player দেখতে পারে।
 
+Cloudflare Workers সরাসরি numeric IP address-এ `fetch()` করতে পারে না। Proxy mode-এ stream বা তার redirect/HLS resource public numeric IP হলে Worker সেটি player-এ redirect করে; video সরাসরি provider থেকে আসে। এ ক্ষেত্রে provider URL ও IP player-এর কাছে দৃশ্যমান হয় এবং Worker-এর portal headers পাঠানো হয় না। Player redirect সমর্থন না করলে, HTTP/HTTPS সীমাবদ্ধতা থাকলে, বা provider নির্দিষ্ট IP/header প্রয়োজন করলে playback নাও চলতে পারে।
+
 Provider যদি IP binding, নির্দিষ্ট network, concurrent connection limit বা Cloudflare IP block ব্যবহার করে, এই পোর্টে প্লেব্যাক নাও চলতে পারে। Provider-এর অনুমোদিত ব্যবহারের নিয়ম মেনে চলুন।
 
 ## ৪. নিজের কম্পিউটারে চালানো
@@ -87,7 +89,7 @@ npm run test:integration
 npm run bundle
 ```
 
-- `npm test`: ১০টি unit test—URL validation, encrypted token, HLS rewriting, redirect credential stripping, playlist escaping, portal response normalization ইত্যাদি।
+- `npm test`: unit tests—URL validation, encrypted token, HLS rewriting, redirect credential stripping, playlist escaping, portal response normalization ইত্যাদি।
 - `npm run test:integration`: আসল Worker runtime ও SQLite Durable Object-এর সঙ্গে একটি mock portal দিয়ে পূর্ণ lifecycle পরীক্ষা। এতে public access/CSRF, connect, sync, M3U, nested HLS, key fetch, byte-range segment, HEAD, paginated sync, failed-sync preservation, direct mode, এবং key revocation পরীক্ষা হয়। কোনো বাস্তব IPTV service-এ request যায় না।
 - `npm run bundle`: deploy না করে `.test-build/index.js` তৈরি করে। এটি build যাচাইয়ের জন্য; নিয়মিত deploy-এ `src/index.js` এবং `wrangler.jsonc` ব্যবহার করুন।
 
@@ -100,7 +102,7 @@ npm run bundle
 | GET | `/health` | সার্ভিসের health; portal connectivity পরীক্ষা নয় |
 | GET | `/api/state` | sanitized configuration, count, playlist URL |
 | POST | `/api/connect` | `{url,mac,model,proxy,sn,device_id,device_id2,signature}` |
-| POST | `/api/settings` | `{streamHosts,proxy}` পরিবর্তন |
+| POST | `/api/settings` | `{proxy}` পরিবর্তন |
 | POST | `/api/sync/start` | নতুন sync |
 | POST | `/api/sync/step` | পরবর্তী page; `done:true` হওয়া পর্যন্ত |
 | GET | `/api/channels?q=News&offset=0` | ১০০টি করে চ্যানেল |
