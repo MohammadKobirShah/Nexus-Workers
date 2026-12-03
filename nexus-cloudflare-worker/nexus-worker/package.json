@@ -1,0 +1,24 @@
+{
+  "name": "nexus-stalker-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --ip 0.0.0.0",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/index.js && node --check src/portal.js && node --check src/security.js && node --check src/ui.js",
+    "test:integration": "npm run bundle && node --test test/integration.mjs",
+    "bundle": "wrangler deploy --dry-run --outdir .test-build"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261129.0-beta",
+    "wrangler": "4.170.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "overrides": {
+    "ws": "^8.23.1"
+  }
+}
