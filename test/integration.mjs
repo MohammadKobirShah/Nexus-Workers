@@ -35,27 +35,28 @@ test('complete Worker lifecycle and streaming proxy',async t=>{
   const mf=new Miniflare({workers:[{
     config:{name:'nexus-test',compatibilityDate:'2026-03-01',compatibilityFlags:['nodejs_compat'],
       manifest:{mainModule:'index.js',modules:{'index.js':{type:'esm',contents:readFileSync('.test-build/index.js','utf8')}}},
-      env:{ADMIN_USER:{type:'text',value:'admin'},ADMIN_PASSWORD:{type:'text',value:'test-password-with-entropy'},APP_SECRET:{type:'text',value:'test-encryption-secret-at-least-32-characters'},NEXUS:{type:'durable-object',worker:'nexus-test',exportName:'NexusStore'}},
+      env:{NEXUS:{type:'durable-object',worker:'nexus-test',exportName:'NexusStore'}},
       exports:{NexusStore:{type:'durable-object',storage:'sqlite'}}},
     dev:{outboundService:{type:'fetcher',handler:upstream}}
   }]});
   t.after(()=>mf.dispose());
-  const origin='https://nexus.provider.com';let cookie='';
+  const origin='https://nexus.provider.com';
   async function request(path,{data,headers={},method}={}) {
-    return mf.dispatchFetch(new URL(path,origin),{method:method||(data===undefined?'GET':'POST'),headers:{Cookie:cookie,...(data===undefined?{}:{'Content-Type':'application/json','X-Nexus-Client':'dashboard',Origin:origin}),...headers},body:data===undefined?undefined:JSON.stringify(data),redirect:'manual'});
+    return mf.dispatchFetch(new URL(path,origin),{method:method||(data===undefined?'GET':'POST'),headers:{...(data===undefined?{}:{'Content-Type':'application/json','X-Nexus-Client':'dashboard',Origin:origin}),...headers},body:data===undefined?undefined:JSON.stringify(data),redirect:'manual'});
   }
   async function post(path,data={}) {const r=await request(path,{data});assert.equal(r.status,200,await r.clone().text());return r.json()}
   assert.equal((await request('/health')).status,200);
   const home=await request('/');assert.match(await home.text(),/Your channels, connected/);assert.ok(home.headers.get('content-security-policy'));
-  assert.equal((await request('/api/state')).status,401);
+  const publicState=await request('/api/state');assert.equal(publicState.status,200);assert.equal(publicState.headers.get('set-cookie'),null);assert.ok((await publicState.json()).playlistUrl);
   assert.equal((await request('/playlist.m3u')).status,403);
-  assert.equal((await request('/api/login',{data:{},headers:{Origin:'https://evil.com'}})).status,403);
-  const login=await request('/api/login',{data:{username:'admin',password:'test-password-with-entropy'}});
-  assert.equal(login.status,200);cookie=login.headers.get('set-cookie').split(';')[0];assert.match(login.headers.get('set-cookie'),/HttpOnly/);assert.match(login.headers.get('set-cookie'),/Secure/);
+  assert.equal((await request('/api/connect',{data:{},headers:{Origin:'https://evil.com'}})).status,403);
+  assert.equal((await request('/api/connect',{data:{},headers:{'X-Nexus-Client':''}})).status,403);
+  assert.equal((await request('/api/login',{data:{}})).status,404);
+  assert.equal((await request('/api/logout',{data:{}})).status,404);
   await post('/api/connect',{url:'https://portal.provider.com/c/',mac:'00:1A:79:01:02:03',streamHosts:'cdn.provider.com'});
   assert.equal(profileCalls,1);
   assert.deepEqual(await post('/api/sync/start'),{done:true,count:1});
-  const stateResponse=await request('/api/state');assert.match(stateResponse.headers.get('set-cookie'),/Max-Age=300/);const state=await stateResponse.json();assert.equal(state.count,1);assert.equal(state.config.token,undefined);
+  const stateResponse=await request('/api/state');assert.equal(stateResponse.headers.get('set-cookie'),null);const state=await stateResponse.json();assert.equal(state.count,1);assert.equal(state.config.token,undefined);
   const playlist=await request(state.playlistUrl);assert.equal(playlist.status,200);const text=await playlist.text();assert.match(text,/#EXTINF:-1/);assert.match(text,/group-title="News"/);assert.ok(!text.includes('localhost'));
   const playUrl=text.trim().split('\n').at(-1);const resolved=await request(playUrl);assert.equal(resolved.status,302);const capability=resolved.headers.get('location');assert.ok(!capability.includes('cdn.provider.com'));
   const master=await request(capability);assert.equal(master.status,200);const masterText=await master.text();assert.ok(!masterText.includes('cdn.provider.com'));const nestedUrl=masterText.trim().split('\n').at(-1);
@@ -69,6 +70,24 @@ test('complete Worker lifecycle and streaming proxy',async t=>{
   await post('/api/settings',{streamHosts:'cdn.provider.com',proxy:false});const next=await (await request('/api/state')).json();const directPlaylist=await (await request(next.playlistUrl)).text();const direct=await request(directPlaylist.trim().split('\n').at(-1));assert.equal(direct.status,302);assert.equal(direct.headers.get('location'),'https://cdn.provider.com/live/master.m3u8');
   await post('/api/rotate-key');assert.equal((await request(state.playlistUrl)).status,403);assert.equal((await request(capability)).status,403);
   await post('/api/disconnect');assert.equal((await (await request('/api/state')).json()).count,0);
-  await post('/api/logout');assert.equal((await request('/api/state')).status,401);
+  assert.equal((await request('/api/state')).status,200);
   assert.ok(received.some(r=>r.range==='bytes=0-3'));
+});
+
+test('existing playback secret is migrated for active links', async t=>{
+  const secret='existing-playback-secret-at-least-32-characters';
+  const mf=new Miniflare({workers:[{
+    config:{name:'nexus-migration-test',compatibilityDate:'2026-03-01',compatibilityFlags:['nodejs_compat'],
+      manifest:{mainModule:'index.js',modules:{'index.js':{type:'esm',contents:readFileSync('.test-build/index.js','utf8')}}},
+      env:{APP_SECRET:{type:'text',value:secret},NEXUS:{type:'durable-object',worker:'nexus-migration-test',exportName:'NexusStore'}},
+      exports:{NexusStore:{type:'durable-object',storage:'sqlite'}}}
+  }]});
+  t.after(()=>mf.dispose());
+  const {seal}=await import('../src/security.js');
+  const state=await (await mf.dispatchFetch('https://nexus.provider.com/api/state')).json();
+  const key=new URL(state.playlistUrl).searchParams.get('key');
+  const token=await seal({url:'https://cdn.provider.com/a',exp:Date.now()+60000,key},secret);
+  const response=await mf.dispatchFetch('https://nexus.provider.com/proxy?t='+encodeURIComponent(token));
+  // A 409 means the legacy token decrypted and authenticated, but no portal is configured.
+  assert.equal(response.status,409,await response.text());
 });
